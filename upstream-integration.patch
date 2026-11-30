@@ -1,0 +1,147 @@
+diff --git a/Makefile b/Makefile
+index d7027e3..5695423 100644
+--- a/Makefile
++++ b/Makefile
+@@ -13,6 +13,7 @@ VVP = vvp$(ICARUS_SUFFIX)
+ 
+ TEST_OBJS = $(addsuffix .o,$(basename $(wildcard tests/*.S)))
+ FIRMWARE_OBJS = firmware/start.o firmware/irq.o firmware/print.o firmware/hello.o firmware/sieve.o firmware/multest.o firmware/stats.o
++MLACT_OBJS = firmware/start_mlact.o firmware/print.o firmware/mlact_demo.o firmware/mlact_ops.o
+ GCC_WARNS  = -Werror -Wall -Wextra -Wshadow -Wundef -Wpointer-arith -Wcast-qual -Wcast-align -Wwrite-strings
+ GCC_WARNS += -Wredundant-decls -Wstrict-prototypes -Wmissing-prototypes -pedantic # -Wconversion
+ TOOLCHAIN_PREFIX = $(RISCV_GNU_TOOLCHAIN_INSTALL_PREFIX)i/bin/riscv32-unknown-elf-
+@@ -48,13 +49,16 @@ test_sp: testbench_sp.vvp firmware/firmware.hex
+ test_axi: testbench.vvp firmware/firmware.hex
+ 	$(VVP) -N $< +axi_test
+ 
++test_mlact: testbench.vvp firmware/mlact.hex
++	$(VVP) -N testbench.vvp +firmware=firmware/mlact.hex
++
+ test_synth: testbench_synth.vvp firmware/firmware.hex
+ 	$(VVP) -N $<
+ 
+ test_verilator: testbench_verilator firmware/firmware.hex
+ 	./testbench_verilator
+ 
+-testbench.vvp: testbench.v picorv32.v
++testbench.vvp: testbench.v picorv32.v pcpi_ml_activations.v
+ 	$(IVERILOG) -o $@ $(subst C,-DCOMPRESSED_ISA,$(COMPRESSED_ISA)) $^
+ 	chmod -x $@
+ 
+@@ -102,19 +106,38 @@ synth.v: picorv32.v scripts/yosys/synth_sim.ys
+ firmware/firmware.hex: firmware/firmware.bin firmware/makehex.py
+ 	$(PYTHON) firmware/makehex.py $< 32768 > $@
+ 
++firmware/mlact.hex: firmware/mlact.bin firmware/makehex.py
++	$(PYTHON) firmware/makehex.py $< 32768 > $@
++
+ firmware/firmware.bin: firmware/firmware.elf
+ 	$(TOOLCHAIN_PREFIX)objcopy -O binary $< $@
+ 	chmod -x $@
+ 
++firmware/mlact.bin: firmware/mlact.elf
++	$(TOOLCHAIN_PREFIX)objcopy -O binary $< $@
++	chmod -x $@
++
+ firmware/firmware.elf: $(FIRMWARE_OBJS) $(TEST_OBJS) firmware/sections.lds
+ 	$(TOOLCHAIN_PREFIX)gcc -Os -mabi=ilp32 -march=rv32im$(subst C,c,$(COMPRESSED_ISA)) -ffreestanding -nostdlib -o $@ \
+ 		-Wl,--build-id=none,-Bstatic,-T,firmware/sections.lds,-Map,firmware/firmware.map,--strip-debug \
+ 		$(FIRMWARE_OBJS) $(TEST_OBJS) -lgcc
+ 	chmod -x $@
+ 
++firmware/mlact.elf: $(MLACT_OBJS) firmware/sections.lds
++	$(TOOLCHAIN_PREFIX)gcc -Os -mabi=ilp32 -march=rv32im$(subst C,c,$(COMPRESSED_ISA)) -ffreestanding -nostdlib -o $@ \
++		-Wl,--build-id=none,-Bstatic,-T,firmware/sections.lds,-Map,firmware/mlact.map,--strip-debug \
++		$(MLACT_OBJS) -lgcc
++	chmod -x $@
++
+ firmware/start.o: firmware/start.S
+ 	$(TOOLCHAIN_PREFIX)gcc -c -mabi=ilp32 -march=rv32im$(subst C,c,$(COMPRESSED_ISA)) -o $@ $<
+ 
++firmware/start_mlact.o: firmware/mlact_start.S
++	$(TOOLCHAIN_PREFIX)gcc -c -mabi=ilp32 -march=rv32im$(subst C,c,$(COMPRESSED_ISA)) -o $@ $<
++
++firmware/mlact_ops.o: firmware/mlact_ops.S
++	$(TOOLCHAIN_PREFIX)gcc -c -mabi=ilp32 -march=rv32im$(subst C,c,$(COMPRESSED_ISA)) -o $@ $<
++
+ firmware/%.o: firmware/%.c
+ 	$(TOOLCHAIN_PREFIX)gcc -c -mabi=ilp32 -march=rv32i$(subst C,c,$(COMPRESSED_ISA)) -Os --std=c99 $(GCC_WARNS) -ffreestanding -nostdlib -o $@ $<
+ 
+@@ -177,8 +200,9 @@ clean:
+ 		riscv-gnu-toolchain-riscv32im riscv-gnu-toolchain-riscv32imc
+ 	rm -vrf $(FIRMWARE_OBJS) $(TEST_OBJS) check.smt2 check.vcd synth.v synth.log \
+ 		firmware/firmware.elf firmware/firmware.bin firmware/firmware.hex firmware/firmware.map \
++		firmware/mlact.elf firmware/mlact.bin firmware/mlact.hex firmware/mlact.map $(MLACT_OBJS) \
+ 		testbench.vvp testbench_sp.vvp testbench_synth.vvp testbench_ez.vvp \
+ 		testbench_rvf.vvp testbench_wb.vvp testbench.vcd testbench.trace \
+ 		testbench_verilator testbench_verilator_dir
+ 
+-.PHONY: test test_vcd test_sp test_axi test_wb test_wb_vcd test_ez test_ez_vcd test_synth download-tools build-tools toc clean
++.PHONY: test test_vcd test_sp test_axi test_mlact test_wb test_wb_vcd test_ez test_ez_vcd test_synth download-tools build-tools toc clean
+diff --git a/firmware/firmware.h b/firmware/firmware.h
+index 59d3f11..c22bb0d 100644
+--- a/firmware/firmware.h
++++ b/firmware/firmware.h
+@@ -40,4 +40,7 @@ void multest(void);
+ // stats.c
+ void stats(void);
+ 
++// mlact_demo.c
++int mlact_demo(void);
++
+ #endif
+diff --git a/testbench.v b/testbench.v
+index 9d8e249..398a55f 100644
+--- a/testbench.v
++++ b/testbench.v
+@@ -108,6 +108,15 @@ module picorv32_wrapper #(
+ 	wire        mem_axi_rready;
+ 	wire [31:0] mem_axi_rdata;
+ 
++	wire        pcpi_valid;
++	wire [31:0] pcpi_insn;
++	wire [31:0] pcpi_rs1;
++	wire [31:0] pcpi_rs2;
++	wire        pcpi_wr;
++	wire [31:0] pcpi_rd;
++	wire        pcpi_wait;
++	wire        pcpi_ready;
++
+ 	axi4_memory #(
+ 		.AXI_TEST (AXI_TEST),
+ 		.VERBOSE  (VERBOSE)
+@@ -194,6 +203,14 @@ module picorv32_wrapper #(
+ 		.mem_axi_rvalid (mem_axi_rvalid ),
+ 		.mem_axi_rready (mem_axi_rready ),
+ 		.mem_axi_rdata  (mem_axi_rdata  ),
++		.pcpi_valid     (pcpi_valid     ),
++		.pcpi_insn      (pcpi_insn      ),
++		.pcpi_rs1       (pcpi_rs1       ),
++		.pcpi_rs2       (pcpi_rs2       ),
++		.pcpi_wr        (pcpi_wr        ),
++		.pcpi_rd        (pcpi_rd        ),
++		.pcpi_wait      (pcpi_wait      ),
++		.pcpi_ready     (pcpi_ready     ),
+ 		.irq            (irq            ),
+ `ifdef RISCV_FORMAL
+ 		.rvfi_valid     (rvfi_valid     ),
+@@ -220,6 +237,19 @@ module picorv32_wrapper #(
+ 		.trace_data     (trace_data     )
+ 	);
+ 
++	pcpi_ml_activations pcpi_act (
++		.clk       (clk       ),
++		.resetn    (resetn    ),
++		.pcpi_valid(pcpi_valid),
++		.pcpi_insn (pcpi_insn ),
++		.pcpi_rs1  (pcpi_rs1  ),
++		.pcpi_rs2  (pcpi_rs2  ),
++		.pcpi_wr   (pcpi_wr   ),
++		.pcpi_rd   (pcpi_rd   ),
++		.pcpi_wait (pcpi_wait ),
++		.pcpi_ready(pcpi_ready)
++	);
++
+ `ifdef RISCV_FORMAL
+ 	picorv32_rvfimon rvfi_monitor (
+ 		.clock          (clk           ),

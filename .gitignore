@@ -1,0 +1,4 @@
+*.vvp
+*.vcd
+/simulation_output.log
+__pycache__/
